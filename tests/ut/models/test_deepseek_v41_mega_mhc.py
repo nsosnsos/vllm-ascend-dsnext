@@ -111,6 +111,10 @@ def test_v41_decoder_fuses_incoming_ffn_post_into_attention_and_ffn_pre(monkeypa
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.enable_mega_mhc = True
+    # This test deliberately bypasses __init__; stub the norm modules that
+    # forward passes into the mocked MegaMHC helper.
+    layer.input_layernorm = torch.nn.Identity()
+    layer.post_attention_layernorm = torch.nn.Identity()
     layer.hc_mult = 4
     layer.hc_attn_fn = torch.nn.Parameter(torch.empty(24, 4096))
     layer.hc_attn_scale = torch.nn.Parameter(torch.empty(3))
