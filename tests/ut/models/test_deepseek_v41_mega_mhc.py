@@ -163,4 +163,7 @@ def test_v41_decoder_fuses_incoming_ffn_post_into_attention_and_ffn_pre(monkeypa
     assert layer._mega_mhc.call_count == 2
     assert layer._mega_mhc.call_args_list[0].args[0] is not None
     assert layer.self_attn.call_args.args[1] is attn_input
-    layer.mlp.assert_called_once_with(ffn_input, input_ids=torch.arange(tokens))
+    layer.mlp.assert_called_once()
+    mlp_args, mlp_kwargs = layer.mlp.call_args
+    assert mlp_args[0] is ffn_input
+    torch.testing.assert_close(mlp_kwargs["input_ids"], torch.arange(tokens))
