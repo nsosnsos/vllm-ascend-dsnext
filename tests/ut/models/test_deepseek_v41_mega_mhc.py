@@ -8,8 +8,6 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
-pytest.importorskip("vllm.transformers_utils.configs.deepseek_v41")
-
 from vllm_ascend.ops.mega_mhc_v41 import MegaMHCLazyPost, mega_mhc_post_pre_norm
 
 
@@ -105,7 +103,6 @@ def test_v41_mega_mhc_rejects_incompatible_lazy_state(field, value, monkeypatch)
             num_sinkhorn_iters=20,
             layer_norm=norm,
         )
-
 
 
 def test_v41_decoder_fuses_incoming_ffn_post_into_attention_and_ffn_pre(monkeypatch):
