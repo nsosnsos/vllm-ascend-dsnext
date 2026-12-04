@@ -280,6 +280,7 @@ class AscendConfig:
             "refresh": false,
             "enable_cpu_binding": true,
             "enable_engram": false,
+            "enable_mega_mhc": false,
             "enable_engram_offload": false,
             "engram_tp_size": null,
             "engram_storage": "mxfp8",
@@ -421,6 +422,8 @@ class AscendConfig:
     # Enable the V4.1 Engram path. It remains opt-in while graph replay and
     # multistream performance are being validated on real NPU hardware.
     enable_engram: bool = False
+    # Fuse shifted V4.1 HC Post -> next HC Pre -> RMSNorm through DeepGEMM-Ascend.
+    enable_mega_mhc: bool = False
     # Store row-sharded tables in CANN ElasticBuffer.
     enable_engram_offload: bool = False
     # None resolves to the distributed world size (including DP) during

@@ -433,13 +433,14 @@ class DeepseekV41Attention(DeepseekV4Attention):
 
 
 class DeepseekV41DecoderLayer(DeepseekV2DecoderLayer):
-    """V4.1 block with the checkpoint's delayed mHC coefficient handoff."""
+    """V4.1 block with shifted mHC and optional DeepGEMM MegaMHC fusion."""
 
     attention_cls = DeepseekV41Attention
 
     def __init__(self, vllm_config, prefix, **kwargs):
         super().__init__(vllm_config, prefix, **kwargs)
         config = vllm_config.model_config.hf_config
+        self.enable_mega_mhc = get_ascend_config().enable_mega_mhc
         engram_enabled = get_ascend_config().enable_engram
         quant_config = vllm_config.quant_config
         is_draft_layer = bool(kwargs.get("is_draft_layer", False))
@@ -451,7 +452,6 @@ class DeepseekV41DecoderLayer(DeepseekV2DecoderLayer):
             context[self.engram.layer_name] = self.engram
         else:
             self.engram = None
-        # self.ffn_norm = RMSNorm(config.hidden_size, eps=self.norm_eps)
 
     def hc_pre(self, x: torch.Tensor, pre_mix: torch.Tensor, hc_fn: torch.Tensor,
                hc_scale: torch.Tensor, hc_base: torch.Tensor):
@@ -469,40 +469,86 @@ class DeepseekV41DecoderLayer(DeepseekV2DecoderLayer):
         return y, post, comb, pre
 
     def hc_post(self, x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor):
-        y = torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
-        return y
+        return torch.ops.cann_ops_transformer.mhc_post(residual, comb, x, post)
 
     @staticmethod
     def hc_pre_mix(x: torch.Tensor, pre_mix: torch.Tensor):
         y = torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=1)
         return y.to(x.dtype)
 
-    def forward(
-            self,
-            positions,
-            hidden_states,
-            pre_mix,
-            llama_4_scaling=None,
-            input_ids=None,
-    ):
-        residual = hidden_states
-        x, attn_post, attn_comb, attn_pre = self.hc_pre(
-            hidden_states, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base
-        )
-        x = self.input_layernorm(x)
-        x = self.self_attn(positions, x, llama_4_scaling)
-        hidden_states = self.hc_post(x, residual, attn_post, attn_comb)
+    def _mega_mhc(self, x, lazy_post, hc_fn, hc_scale, hc_base, layer_norm):
+        from vllm_ascend.ops.mega_mhc_v41 import mega_mhc_post_pre_norm
 
-        residual = hidden_states
-        x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
-            hidden_states, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base
+        return mega_mhc_post_pre_norm(
+            x=x,
+            lazy_post=lazy_post,
+            hc_fn=hc_fn,
+            hc_scale=hc_scale,
+            hc_base=hc_base,
+            hc_mult=self.hc_mult,
+            hc_norm_eps=self.norm_eps,
+            hc_pre_eps=self.hc_eps,
+            hc_post_scale=2.0,
+            sinkhorn_eps=self.hc_eps,
+            num_sinkhorn_iters=self.hc_sinkhorn_iters,
+            layer_norm=layer_norm,
         )
-        # x = self.ffn_norm(x)
-        x = self.post_attention_layernorm(x)
-        # The MoE re-casts the router input to fp32 internally on the SP-chunked tensor.
-        x = self.mlp(x, input_ids=input_ids)
-        hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
-        return hidden_states, ffn_pre
+
+    def forward(
+        self,
+        positions,
+        hidden_states,
+        pre_mix,
+        llama_4_scaling=None,
+        input_ids=None,
+        lazy_post=None,
+    ):
+        if not self.enable_mega_mhc:
+            residual = hidden_states
+            x, attn_post, attn_comb, attn_pre = self.hc_pre(
+                hidden_states, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base
+            )
+            x = self.input_layernorm(x)
+            x = self.self_attn(positions, x, llama_4_scaling)
+            residual = self.hc_post(x, residual, attn_post, attn_comb)
+            x, ffn_post, ffn_comb, ffn_pre = self.hc_pre(
+                residual, attn_pre, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base
+            )
+            x = self.post_attention_layernorm(x)
+            x = self.mlp(x, input_ids=input_ids)
+            hidden_states = self.hc_post(x, residual, ffn_post, ffn_comb)
+            return hidden_states, ffn_pre
+
+        # The first attention sub-layer has no preceding Post to fuse. Later
+        # layers receive the previous FFN output and its lazy Post state.
+        if lazy_post is None:
+            residual = hidden_states
+            x, attn_post, attn_comb, attn_pre = self.hc_pre(
+                hidden_states, pre_mix, self.hc_attn_fn, self.hc_attn_scale, self.hc_attn_base
+            )
+            x = self.input_layernorm(x)
+            from vllm_ascend.ops.mega_mhc_v41 import MegaMHCLazyPost
+
+            attn_lazy = MegaMHCLazyPost(
+                residual=residual,
+                post_mix=attn_post.unsqueeze(-1),
+                comb_res_mix=attn_comb,
+                pre_mix=attn_pre.unsqueeze(-1),
+            )
+        else:
+            x, attn_lazy = self._mega_mhc(
+                hidden_states, lazy_post, self.hc_attn_fn, self.hc_attn_scale,
+                self.hc_attn_base, self.input_layernorm,
+            )
+
+        attn_output = self.self_attn(positions, x, llama_4_scaling)
+        x, ffn_lazy = self._mega_mhc(
+            attn_output, attn_lazy, self.hc_ffn_fn, self.hc_ffn_scale,
+            self.hc_ffn_base, self.post_attention_layernorm,
+        )
+        hidden_states = self.mlp(x, input_ids=input_ids)
+        next_pre_mix = ffn_lazy.pre_mix.squeeze(-1)
+        return hidden_states, next_pre_mix, ffn_lazy
 
 
 class DeepseekV41Model(DeepseekV4Model):
@@ -883,6 +929,8 @@ class DeepseekV41Model(DeepseekV4Model):
         pre_mix = torch.zeros_like(hidden_states[..., 0], dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
+        mega_mhc_enabled = get_ascend_config().enable_mega_mhc
+        lazy_post = None
         aux_hidden_states = []
         moe_input_ids = input_ids
         if self.needs_moe_input_ids:
@@ -902,8 +950,20 @@ class DeepseekV41Model(DeepseekV4Model):
             # DSpark consumes the residual stream entering its configured
             # target layers. The runner expresses checkpoint IDs as one-based.
             if layer.layer_idx + 1 in self.aux_hidden_state_layers:
+                if mega_mhc_enabled and lazy_post is not None:
+                    hidden_states = last_layer.hc_post(
+                        hidden_states, lazy_post.residual, lazy_post.post_mix.squeeze(-1), lazy_post.comb_res_mix
+                    )
+                    pre_mix = lazy_post.pre_mix.squeeze(-1)
+                    lazy_post = None
                 aux_hidden_states.append(hidden_states.mean(dim=1))
             if layer.engram is not None and (forward_engram or token_mask.numel()):
+                if mega_mhc_enabled and lazy_post is not None:
+                    hidden_states = last_layer.hc_post(
+                        hidden_states, lazy_post.residual, lazy_post.post_mix.squeeze(-1), lazy_post.comb_res_mix
+                    )
+                    pre_mix = lazy_post.pre_mix.squeeze(-1)
+                    lazy_post = None
                 n = hidden_states.shape[0]
                 if forward_engram:
                     key, value, weight = pending_kv.pop(layer.layer_idx)
@@ -931,6 +991,12 @@ class DeepseekV41Model(DeepseekV4Model):
                 plan = self.shared_attention_state.step_private_circle_plan
                 plan_tail_idx = plan.get("tail_row_idx") if plan is not None else None
                 if plan_tail_idx is not None:
+                    if mega_mhc_enabled and lazy_post is not None:
+                        hidden_states = last_layer.hc_post(
+                            hidden_states, lazy_post.residual, lazy_post.post_mix.squeeze(-1), lazy_post.comb_res_mix
+                        )
+                        pre_mix = lazy_post.pre_mix.squeeze(-1)
+                        lazy_post = None
                     # Cut-layer trim: the last KV source writes its KV (SWA,
                     # compressed, index K) for every row in store-only mode,
                     # then the boundary gathers and the cut layer reruns fully
@@ -953,8 +1019,19 @@ class DeepseekV41Model(DeepseekV4Model):
                         tail_total_rows,
                         tail_row_idx.numel(),
                     )
-            hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=moe_input_ids)
+            if mega_mhc_enabled:
+                hidden_states, pre_mix, lazy_post = layer(
+                    positions, hidden_states, pre_mix, None, input_ids=moe_input_ids, lazy_post=lazy_post
+                )
+            else:
+                hidden_states, pre_mix = layer(positions, hidden_states, pre_mix, None, input_ids=moe_input_ids)
             if forward_engram:
+                if mega_mhc_enabled and lazy_post is not None:
+                    hidden_states = last_layer.hc_post(
+                        hidden_states, lazy_post.residual, lazy_post.post_mix.squeeze(-1), lazy_post.comb_res_mix
+                    )
+                    pre_mix = lazy_post.pre_mix.squeeze(-1)
+                    lazy_post = None
                 if layer.layer_idx == 0 and engram_layers[0] != 0:
                     pending_kv[engram_layers[0]] = torch.ops.vllm.engram_precompute(
                         hashes,
@@ -977,6 +1054,11 @@ class DeepseekV41Model(DeepseekV4Model):
                     )
 
         assert last_layer is not None
+        if mega_mhc_enabled and lazy_post is not None:
+            hidden_states = last_layer.hc_post(
+                hidden_states, lazy_post.residual, lazy_post.post_mix.squeeze(-1), lazy_post.comb_res_mix
+            )
+            pre_mix = lazy_post.pre_mix.squeeze(-1)
         hidden_states = last_layer.hc_pre_mix(hidden_states, pre_mix)
         hidden_states = self.norm(hidden_states)
         if tail_row_idx is not None:
