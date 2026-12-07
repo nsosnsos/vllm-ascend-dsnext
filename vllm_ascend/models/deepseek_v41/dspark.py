@@ -254,19 +254,39 @@ class DeepseekV41DSparkModel(DeepseekV4DSparkModel):
         pre_mix = hidden_states.new_zeros(hidden_states.shape[0], self.hc_mult, dtype=torch.float32)
         pre_mix[:, 0] = 1.0
         last_layer = None
+        mega_mhc_enabled = self.layers[str(self.mtp_start_layer_idx)].enable_mega_mhc
+        lazy_post = None
         moe_input_ids = input_ids
         if self.needs_moe_input_ids:
             moe_input_ids = torch.where(input_ids == -1, 0, input_ids)
         for layer in self.layers.values():
             last_layer = layer
-            hidden_states, pre_mix = layer(
-                positions,
-                hidden_states,
-                pre_mix,
-                llama_4_scaling=None,
-                input_ids=moe_input_ids,
-            )
+            if mega_mhc_enabled:
+                hidden_states, pre_mix, lazy_post = layer(
+                    positions,
+                    hidden_states,
+                    pre_mix,
+                    llama_4_scaling=None,
+                    input_ids=moe_input_ids,
+                    lazy_post=lazy_post,
+                )
+            else:
+                hidden_states, pre_mix = layer(
+                    positions,
+                    hidden_states,
+                    pre_mix,
+                    llama_4_scaling=None,
+                    input_ids=moe_input_ids,
+                )
         assert last_layer is not None
+        if mega_mhc_enabled and lazy_post is not None:
+            hidden_states = last_layer.hc_post(
+                hidden_states,
+                lazy_post.residual,
+                lazy_post.post_mix.squeeze(-1),
+                lazy_post.comb_res_mix,
+            )
+            pre_mix = lazy_post.pre_mix.squeeze(-1)
         return last_layer.hc_pre_mix(hidden_states, pre_mix)
 
     def markov_embed(self, token_ids: torch.Tensor) -> torch.Tensor:
