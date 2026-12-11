@@ -225,7 +225,7 @@ def _toy_pre_mix(x, pre_mix):
 def _make_toy_decoder_layer(layer_idx, enable_mega_mhc, coeff_records):
     from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
 
-    tokens, routes, hidden = 2, 4, 16
+    routes, hidden = 4, 16
     layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
     torch.nn.Module.__init__(layer)
     layer.enable_mega_mhc = enable_mega_mhc
@@ -358,13 +358,21 @@ def test_v41_mega_mhc_fusion_matches_unfused_coefficients_hidden_and_logits():
             )
         else:
             x, attn_lazy = layer._mega_mhc(
-                hidden_states, lazy_post, layer.hc_attn_fn, layer.hc_attn_scale,
-                layer.hc_attn_base, layer.input_layernorm,
+                hidden_states,
+                lazy_post,
+                layer.hc_attn_fn,
+                layer.hc_attn_scale,
+                layer.hc_attn_base,
+                layer.input_layernorm,
             )
         attn_output = layer.self_attn(torch.arange(tokens), x)
         ffn_input, lazy_post = layer._mega_mhc(
-            attn_output, attn_lazy, layer.hc_ffn_fn, layer.hc_ffn_scale,
-            layer.hc_ffn_base, layer.post_attention_layernorm,
+            attn_output,
+            attn_lazy,
+            layer.hc_ffn_fn,
+            layer.hc_ffn_scale,
+            layer.hc_ffn_base,
+            layer.post_attention_layernorm,
         )
         hidden_states = layer.mlp(ffn_input, input_ids=torch.arange(tokens))
         pre_mix = lazy_post.pre_mix.squeeze(-1)
