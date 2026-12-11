@@ -63,13 +63,29 @@ def test_v41_mega_mhc_calls_deepgemm_cann_api_and_returns_lazy_state(monkeypatch
     assert args[2] is lazy.pre_mix
     assert args[3] is lazy.post_mix
     assert args[4] is lazy.comb_res_mix
+    assert kwargs["fn"] is hc_fn
+    assert kwargs["mix_scales"] is hc_scale
+    assert kwargs["mix_bases"] is hc_base
     assert kwargs["hc_mult"] == 4
+    assert kwargs["hc_norm_eps"] == 1e-6
+    assert kwargs["hc_pre_eps"] == 1e-6
     assert kwargs["hc_post_scale"] == 2.0
+    assert kwargs["sinkhorn_eps"] == 1e-6
     assert kwargs["num_sinkhorn_iters"] == 20
     assert kwargs["rmsnorm_weight"] is norm.weight
     assert kwargs["rmsnorm_eps"] == norm.variance_epsilon
-    assert kwargs["y_bf16"] is not None
+    assert kwargs["rmsnorm_scale"] == norm.out_scale
+    assert kwargs["new_residual"].shape == lazy.residual.shape
+    assert kwargs["new_prev_mix"].shape == lazy.pre_mix.shape
+    assert kwargs["new_post_mix"].shape == lazy.post_mix.shape
+    assert kwargs["new_comb_res_mix"].shape == lazy.comb_res_mix.shape
+    assert kwargs["y_bf16"].shape == x.shape
+    assert kwargs["y_bf16"].dtype == torch.bfloat16
     assert kwargs["y_fp8"] is None
+    assert kwargs["y_gemm_sf"] is None
+    assert kwargs["y_routed_sf"] is None
+    assert kwargs["y_shared_sf"] is None
+    assert kwargs["shared_sf_block_m"] == 0
 
 
 @pytest.mark.parametrize(
@@ -246,7 +262,7 @@ def _make_toy_decoder_layer(layer_idx, enable_mega_mhc, coeff_records):
 
     layer.hc_pre = hc_pre
     layer.hc_post = hc_post
-    layer.hc_pre_mix = staticmethod(_toy_pre_mix)
+    layer.hc_pre_mix = _toy_pre_mix
     layer.self_attn = lambda positions, x, scaling=None: (x * 0.75 + (layer_idx + 1) * 0.125).to(x.dtype)
     layer.mlp = lambda x, input_ids=None: (x * 1.25 - (layer_idx + 1) * 0.0625).to(x.dtype)
 
@@ -315,7 +331,8 @@ def test_v41_mega_mhc_fusion_matches_unfused_coefficients_hidden_and_logits():
         hidden_states = layer.hc_post(x, residual, ffn_post, ffn_comb)
         pre_mix = ffn_pre
 
-    unfused_hidden = _toy_pre_mix(hidden_states, pre_mix)
+    unfused_post_hidden = hidden_states
+    unfused_hidden = _toy_pre_mix(unfused_post_hidden, pre_mix)
 
     # Fused reference: first attention HC-Pre remains explicit; all subsequent
     # Post/Pre/Norm triplets are represented by the MegaMHC lazy-state helper.
@@ -363,12 +380,14 @@ def test_v41_mega_mhc_fusion_matches_unfused_coefficients_hidden_and_logits():
 
     assert len(unfused_coeffs) == len(fused_coeffs) == 4
     for expected, actual in zip(unfused_coeffs, fused_coeffs):
-        assert actual["fn"] is not expected["fn"]  # equivalent layer-local parameter objects
+        torch.testing.assert_close(actual["fn"], expected["fn"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["scale"], expected["scale"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["base"], expected["base"], rtol=0, atol=0)
         torch.testing.assert_close(actual["post"], expected["post"], rtol=0, atol=0)
         torch.testing.assert_close(actual["comb"], expected["comb"], rtol=0, atol=0)
         torch.testing.assert_close(actual["pre"], expected["pre"], rtol=0, atol=0)
 
-    torch.testing.assert_close(fused_post, hidden_states.new_empty(fused_post.shape).copy_(fused_post))
+    torch.testing.assert_close(fused_post, unfused_post_hidden, rtol=0, atol=0)
     torch.testing.assert_close(fused_hidden, unfused_hidden, rtol=0, atol=0)
 
     logits_weight = torch.randn(vocab, hidden, dtype=torch.float32)
