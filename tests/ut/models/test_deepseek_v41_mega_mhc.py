@@ -406,3 +406,115 @@ def test_v41_mega_mhc_fusion_matches_unfused_coefficients_hidden_and_logits():
     unfused_logits = torch.nn.functional.linear(unfused_hidden.float(), logits_weight)
     fused_logits = torch.nn.functional.linear(fused_hidden.float(), logits_weight)
     torch.testing.assert_close(fused_logits, unfused_logits, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tokens", [16, 32])
+def test_v41_mega_mhc_custom_op_compile_npu_graph_capture_replay(tokens):
+    """Exercise real MegaMHC through Dynamo and NPU graph capture/replay.
+
+    This is intentionally an Ascend integration test: FakeTensor only covers
+    tracing metadata, while this test checks real output allocations and
+    DeepGEMM writes during graph capture and replay.
+    """
+    if not hasattr(torch, "npu") or not torch.npu.is_available():
+        pytest.skip("MegaMHC graph replay test requires an available Ascend NPU")
+    pytest.importorskip("deep_gemm")
+    if not hasattr(torch.npu, "NPUGraph") or not hasattr(torch.npu, "graph"):
+        pytest.skip("This torch_npu build does not expose NPUGraph capture APIs")
+
+    from vllm_ascend.ops.mega_mhc_v41 import _mega_mhc_custom_op
+
+    device = torch.device("npu")
+    routes, hidden = 4, 1024
+
+    def make_inputs(seed):
+        generator = torch.Generator(device="cpu").manual_seed(seed)
+
+        def randn(shape, dtype):
+            return torch.randn(shape, generator=generator, dtype=dtype).to(device)
+
+        return (
+            randn((tokens, hidden), torch.bfloat16),
+            randn((tokens, routes, hidden), torch.bfloat16),
+            torch.softmax(randn((tokens, routes, 1), torch.float32), dim=1),
+            randn((tokens, routes, 1), torch.float32),
+            randn((tokens, routes, routes), torch.float32),
+            randn((24, routes * hidden), torch.float32),
+            torch.ones((3,), device=device, dtype=torch.float32),
+            torch.zeros((24,), device=device, dtype=torch.float32),
+            torch.ones((hidden,), device=device, dtype=torch.bfloat16),
+            4,
+            1e-6,
+            1e-6,
+            2.0,
+            1e-6,
+            20,
+            1e-6,
+            1.0,
+        )
+
+    def assert_output_contract(outputs, inputs):
+        x, residual, prev_mix = inputs[:3]
+        assert len(outputs) == 5
+        expected_shapes = (
+            x.shape,
+            residual.shape,
+            prev_mix.shape,
+            inputs[3].shape,
+            inputs[4].shape,
+        )
+        for output, shape in zip(outputs, expected_shapes):
+            assert output.shape == shape
+            assert output.device == device
+        assert outputs[0].dtype == torch.bfloat16
+        assert outputs[1].dtype == residual.dtype
+        assert outputs[2].dtype == prev_mix.dtype
+        assert outputs[3].dtype == inputs[3].dtype
+        assert outputs[4].dtype == inputs[4].dtype
+        input_ptrs = {tensor.data_ptr() for tensor in inputs if isinstance(tensor, torch.Tensor)}
+        output_ptrs = [tensor.data_ptr() for tensor in outputs]
+        assert len(set(output_ptrs)) == len(output_ptrs), "MegaMHC output buffers must not alias each other"
+        assert not (input_ptrs & set(output_ptrs)), "MegaMHC outputs must not alias input buffers"
+
+    static_inputs = make_inputs(20261211)
+    compiled_op = torch.compile(_mega_mhc_custom_op, fullgraph=True)
+
+    # Compile and warm up before capture. The eager reference is also a real
+    # DeepGEMM invocation, not a mocked custom-op implementation.
+    warmup_outputs = compiled_op(*static_inputs)
+    torch.npu.synchronize()
+    assert_output_contract(warmup_outputs, static_inputs)
+
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph):
+        captured_outputs = compiled_op(*static_inputs)
+    torch.npu.synchronize()
+
+    assert_output_contract(captured_outputs, static_inputs)
+    captured_ptrs = tuple(output.data_ptr() for output in captured_outputs)
+    assert len(set(captured_ptrs)) == 5
+
+    # Change every tensor input after capture. A correct graph replay must use
+    # the updated static input addresses and keep its captured output storage.
+    updated_inputs = make_inputs(20261212)
+    for static_tensor, updated_tensor in zip(static_inputs[:9], updated_inputs[:9]):
+        static_tensor.copy_(updated_tensor)
+    torch.npu.synchronize()
+
+    expected_outputs = _mega_mhc_custom_op(*static_inputs)
+    torch.npu.synchronize()
+    graph.replay()
+    torch.npu.synchronize()
+
+    assert tuple(output.data_ptr() for output in captured_outputs) == captured_ptrs
+    for actual, expected in zip(captured_outputs, expected_outputs):
+        torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
+
+    # Replay more than once to catch use-after-free or allocator reuse of
+    # output buffers after the first graph launch.
+    for _ in range(2):
+        graph.replay()
+        torch.npu.synchronize()
+        assert tuple(output.data_ptr() for output in captured_outputs) == captured_ptrs
+        for actual, expected in zip(captured_outputs, expected_outputs):
+            torch.testing.assert_close(actual, expected, rtol=2e-2, atol=2e-2)
