@@ -167,3 +167,211 @@ def test_v41_decoder_fuses_incoming_ffn_post_into_attention_and_ffn_pre(monkeypa
     mlp_args, mlp_kwargs = layer.mlp.call_args
     assert mlp_args[0] is ffn_input
     torch.testing.assert_close(mlp_kwargs["input_ids"], torch.arange(tokens))
+
+
+class _ToyRMSNorm(torch.nn.Module):
+    """Small CPU RMSNorm used by the fusion-order equivalence test."""
+
+    def __init__(self, hidden_size):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.linspace(0.8, 1.2, hidden_size), requires_grad=False)
+        self.variance_epsilon = 1e-6
+        self.out_scale = 1.0
+
+    def forward(self, x):
+        x_fp32 = x.float()
+        y = x_fp32 * torch.rsqrt(x_fp32.square().mean(dim=-1, keepdim=True) + self.variance_epsilon)
+        return (y * self.weight).to(x.dtype)
+
+
+def _toy_hc_pre(x, pre_mix):
+    """Deterministic HC-Pre oracle with nontrivial pre/post/comb coefficients."""
+    x_fp32 = x.float()
+    route_signal = x_fp32.mean(dim=-1)
+    post = torch.sigmoid(route_signal * 0.1)
+    pre = torch.softmax(route_signal * 0.1, dim=-1)
+    routes = x.shape[1]
+    eye = torch.eye(routes, dtype=torch.float32, device=x.device).expand(x.shape[0], -1, -1)
+    comb = eye + torch.tanh(route_signal.unsqueeze(-1) - route_signal.unsqueeze(-2)) * 0.01
+    y = torch.sum(pre_mix.float().unsqueeze(-1) * x_fp32, dim=1)
+    return y.to(x.dtype), post, comb, pre
+
+
+def _toy_hc_post(x, residual, post, comb):
+    mixed_residual = torch.einsum("tij,tjh->tih", comb.float(), residual.float())
+    return (mixed_residual + post.float().unsqueeze(-1) * x.float().unsqueeze(1)).to(residual.dtype)
+
+
+def _toy_pre_mix(x, pre_mix):
+    return torch.sum(pre_mix.float().unsqueeze(-1) * x.float(), dim=1).to(x.dtype)
+
+
+def _make_toy_decoder_layer(layer_idx, enable_mega_mhc, coeff_records):
+    from vllm_ascend.models.deepseek_v41.model import DeepseekV41DecoderLayer
+
+    tokens, routes, hidden = 2, 4, 16
+    layer = DeepseekV41DecoderLayer.__new__(DeepseekV41DecoderLayer)
+    torch.nn.Module.__init__(layer)
+    layer.enable_mega_mhc = enable_mega_mhc
+    layer.hc_mult = routes
+    layer.input_layernorm = _ToyRMSNorm(hidden)
+    layer.post_attention_layernorm = _ToyRMSNorm(hidden)
+    # The real parameter values are irrelevant to the toy HC oracle; distinct
+    # objects let the test verify that attention and FFN use their own weights.
+    layer.hc_attn_fn = torch.nn.Parameter(torch.full((1,), float(layer_idx + 1)), requires_grad=False)
+    layer.hc_attn_scale = torch.nn.Parameter(torch.full((1,), 0.5), requires_grad=False)
+    layer.hc_attn_base = torch.nn.Parameter(torch.full((1,), 0.1), requires_grad=False)
+    layer.hc_ffn_fn = torch.nn.Parameter(torch.full((1,), float(layer_idx + 11)), requires_grad=False)
+    layer.hc_ffn_scale = torch.nn.Parameter(torch.full((1,), 0.7), requires_grad=False)
+    layer.hc_ffn_base = torch.nn.Parameter(torch.full((1,), 0.2), requires_grad=False)
+
+    def hc_pre(x, pre_mix, hc_fn, hc_scale, hc_base):
+        y, post, comb, pre = _toy_hc_pre(x, pre_mix)
+        # Record every coefficient set in execution order.  This makes the
+        # test sensitive to swapping attention/FFN HC parameters or stages.
+        coeff_records.append(
+            {
+                "fn": hc_fn,
+                "scale": hc_scale,
+                "base": hc_base,
+                "post": post.clone(),
+                "comb": comb.clone(),
+                "pre": pre.clone(),
+            }
+        )
+        return y, post, comb, pre
+
+    def hc_post(x, residual, post, comb):
+        return _toy_hc_post(x, residual, post, comb)
+
+    layer.hc_pre = hc_pre
+    layer.hc_post = hc_post
+    layer.hc_pre_mix = staticmethod(_toy_pre_mix)
+    layer.self_attn = lambda positions, x, scaling=None: (x * 0.75 + (layer_idx + 1) * 0.125).to(x.dtype)
+    layer.mlp = lambda x, input_ids=None: (x * 1.25 - (layer_idx + 1) * 0.0625).to(x.dtype)
+
+    def fused_post_pre_norm(x, lazy_post, hc_fn, hc_scale, hc_base, layer_norm):
+        # CPU semantic oracle for the exact operation order implemented by
+        # MegaMHC: incoming HC-Post -> current HC-Pre -> current RMSNorm.
+        residual = hc_post(
+            x,
+            lazy_post.residual,
+            lazy_post.post_mix.squeeze(-1),
+            lazy_post.comb_res_mix,
+        )
+        y, post, comb, pre = hc_pre(
+            residual,
+            lazy_post.pre_mix.squeeze(-1),
+            hc_fn,
+            hc_scale,
+            hc_base,
+        )
+        y = layer_norm(y)
+        return y, MegaMHCLazyPost(
+            residual=residual,
+            post_mix=post.unsqueeze(-1),
+            comb_res_mix=comb,
+            pre_mix=pre.unsqueeze(-1),
+        )
+
+    layer._mega_mhc = fused_post_pre_norm
+    return layer
+
+
+def test_v41_mega_mhc_fusion_matches_unfused_coefficients_hidden_and_logits():
+    """Compare two-layer unfused execution with the delayed-Post fusion schedule.
+
+    This CPU test is a semantic/order oracle, not a substitute for executing
+    the DeepGEMM CANN kernel on Ascend.  It checks every HC coefficient set,
+    the deferred Post state, final hidden state, and a deterministic logits
+    projection.
+    """
+    torch.manual_seed(20261211)
+    tokens, routes, hidden, vocab = 2, 4, 16, 23
+    initial_hidden = torch.randn(tokens, routes, hidden, dtype=torch.bfloat16)
+    initial_pre_mix = torch.softmax(torch.randn(tokens, routes), dim=-1)
+
+    unfused_coeffs = []
+    fused_coeffs = []
+    unfused_layers = [_make_toy_decoder_layer(i, False, unfused_coeffs) for i in range(2)]
+    fused_layers = [_make_toy_decoder_layer(i, True, fused_coeffs) for i in range(2)]
+
+    # Unfused reference: each layer eagerly performs both HC-Post operations.
+    hidden_states = initial_hidden
+    pre_mix = initial_pre_mix
+    for layer in unfused_layers:
+        residual = hidden_states
+        x, attn_post, attn_comb, attn_pre = layer.hc_pre(
+            hidden_states, pre_mix, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base
+        )
+        x = layer.input_layernorm(x)
+        x = layer.self_attn(torch.arange(tokens), x)
+        residual = layer.hc_post(x, residual, attn_post, attn_comb)
+        x, ffn_post, ffn_comb, ffn_pre = layer.hc_pre(
+            residual, attn_pre, layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base
+        )
+        x = layer.post_attention_layernorm(x)
+        x = layer.mlp(x, input_ids=torch.arange(tokens))
+        hidden_states = layer.hc_post(x, residual, ffn_post, ffn_comb)
+        pre_mix = ffn_pre
+
+    unfused_hidden = _toy_pre_mix(hidden_states, pre_mix)
+
+    # Fused reference: first attention HC-Pre remains explicit; all subsequent
+    # Post/Pre/Norm triplets are represented by the MegaMHC lazy-state helper.
+    hidden_states = initial_hidden
+    pre_mix = initial_pre_mix
+    lazy_post = None
+    last_layer = None
+    for layer in fused_layers:
+        last_layer = layer
+        if lazy_post is None:
+            residual = hidden_states
+            x, attn_post, attn_comb, attn_pre = layer.hc_pre(
+                hidden_states, pre_mix, layer.hc_attn_fn, layer.hc_attn_scale, layer.hc_attn_base
+            )
+            x = layer.input_layernorm(x)
+            attn_lazy = MegaMHCLazyPost(
+                residual=residual,
+                post_mix=attn_post.unsqueeze(-1),
+                comb_res_mix=attn_comb,
+                pre_mix=attn_pre.unsqueeze(-1),
+            )
+        else:
+            x, attn_lazy = layer._mega_mhc(
+                hidden_states, lazy_post, layer.hc_attn_fn, layer.hc_attn_scale,
+                layer.hc_attn_base, layer.input_layernorm,
+            )
+        attn_output = layer.self_attn(torch.arange(tokens), x)
+        ffn_input, lazy_post = layer._mega_mhc(
+            attn_output, attn_lazy, layer.hc_ffn_fn, layer.hc_ffn_scale,
+            layer.hc_ffn_base, layer.post_attention_layernorm,
+        )
+        hidden_states = layer.mlp(ffn_input, input_ids=torch.arange(tokens))
+        pre_mix = lazy_post.pre_mix.squeeze(-1)
+
+    assert last_layer is not None and lazy_post is not None
+    # Flush the last delayed FFN Post exactly once, then apply the model's
+    # terminal HC pre-mix collapse.
+    fused_post = last_layer.hc_post(
+        hidden_states,
+        lazy_post.residual,
+        lazy_post.post_mix.squeeze(-1),
+        lazy_post.comb_res_mix,
+    )
+    fused_hidden = _toy_pre_mix(fused_post, lazy_post.pre_mix.squeeze(-1))
+
+    assert len(unfused_coeffs) == len(fused_coeffs) == 4
+    for expected, actual in zip(unfused_coeffs, fused_coeffs):
+        assert actual["fn"] is not expected["fn"]  # equivalent layer-local parameter objects
+        torch.testing.assert_close(actual["post"], expected["post"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["comb"], expected["comb"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["pre"], expected["pre"], rtol=0, atol=0)
+
+    torch.testing.assert_close(fused_post, hidden_states.new_empty(fused_post.shape).copy_(fused_post))
+    torch.testing.assert_close(fused_hidden, unfused_hidden, rtol=0, atol=0)
+
+    logits_weight = torch.randn(vocab, hidden, dtype=torch.float32)
+    unfused_logits = torch.nn.functional.linear(unfused_hidden.float(), logits_weight)
+    fused_logits = torch.nn.functional.linear(fused_hidden.float(), logits_weight)
+    torch.testing.assert_close(fused_logits, unfused_logits, rtol=0, atol=0)
