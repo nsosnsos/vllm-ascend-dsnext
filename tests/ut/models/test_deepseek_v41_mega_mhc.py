@@ -250,6 +250,8 @@ def _make_toy_decoder_layer(layer_idx, enable_mega_mhc, coeff_records):
                 "fn": hc_fn,
                 "scale": hc_scale,
                 "base": hc_base,
+                "input": x.clone(),
+                "pre_mix_in": pre_mix.clone(),
                 "post": post.clone(),
                 "comb": comb.clone(),
                 "pre": pre.clone(),
@@ -383,6 +385,8 @@ def test_v41_mega_mhc_fusion_matches_unfused_coefficients_hidden_and_logits():
         torch.testing.assert_close(actual["fn"], expected["fn"], rtol=0, atol=0)
         torch.testing.assert_close(actual["scale"], expected["scale"], rtol=0, atol=0)
         torch.testing.assert_close(actual["base"], expected["base"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["input"], expected["input"], rtol=0, atol=0)
+        torch.testing.assert_close(actual["pre_mix_in"], expected["pre_mix_in"], rtol=0, atol=0)
         torch.testing.assert_close(actual["post"], expected["post"], rtol=0, atol=0)
         torch.testing.assert_close(actual["comb"], expected["comb"], rtol=0, atol=0)
         torch.testing.assert_close(actual["pre"], expected["pre"], rtol=0, atol=0)
