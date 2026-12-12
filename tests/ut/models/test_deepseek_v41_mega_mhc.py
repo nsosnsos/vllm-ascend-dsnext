@@ -455,6 +455,7 @@ def test_v41_mega_mhc_custom_op_compile_npu_graph_capture_replay(tokens):
 
     def assert_output_contract(outputs, inputs):
         x, residual, prev_mix = inputs[:3]
+        expected_device = x.device
         assert len(outputs) == 5
         expected_shapes = (
             x.shape,
@@ -465,7 +466,7 @@ def test_v41_mega_mhc_custom_op_compile_npu_graph_capture_replay(tokens):
         )
         for output, shape in zip(outputs, expected_shapes):
             assert output.shape == shape
-            assert output.device == device
+            assert output.device == expected_device
         assert outputs[0].dtype == torch.bfloat16
         assert outputs[1].dtype == residual.dtype
         assert outputs[2].dtype == prev_mix.dtype
